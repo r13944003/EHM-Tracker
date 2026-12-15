@@ -4,7 +4,7 @@ import torch
 import imageio
 import numpy as np
 import os.path as osp
-import math,shutil,json,torchvision
+import math,shutil,json,pickle,torchvision
 from pytorch3d.renderer import PointLights
 from tqdm.auto import tqdm
 from PIL import Image
@@ -32,6 +32,11 @@ class DataPreparePipeline(object):
 
         self.dwpose_detector = instantiate_from_config(load_config(self.cfg.dwpose_cfg_path))
         self.dwpose_detector.warmup()
+        self.sapiens2 = None
+        if getattr(self.cfg, 'kp2d', 'dwpose') != 'dwpose':
+            from .modules.sapiens2.kp2d import Sapiens2Kp2d
+            self.sapiens2 = Sapiens2Kp2d(self.cfg.sapiens2_onnx_path)
+        self._last_sapiens2 = None
         self.pixie_encoder = instantiate_from_config(load_config(self.cfg.pixie_cfg_path))
         self.pixie_encoder.to(self.device)
         self.matte = instantiate_from_config(load_config(self.cfg.matting_cfg_path))
@@ -99,6 +104,53 @@ class DataPreparePipeline(object):
         R, T = cam2persp_cam_fov_body(wcam, tanfov=self.cfg.tanfov)
         return torch.cat((R, T[..., None]), axis=-1)
     
+    def _fill_invisible_hands(self, base_results, kp2d_side, id_share):
+        """Plan Q5: a hand Sapiens2 does not see keeps the finger pose (HaMeR hand_pose) of the nearest frame
+        where it is seen; with no such frame, HaMeR's mean pose over the clip. MANO shape is averaged over the
+        frames where that hand is seen. Fingers stay frozen in the fit, as in the original EHM."""
+        keys = list(base_results.keys())
+        for side in ('left', 'right'):
+            vis = np.array([kp2d_side.get(k) is not None and kp2d_side[k]['visible'][side] for k in keys])
+            key = f'{side}_mano_coeffs'
+            if vis.any():
+                seen = np.nonzero(vis)[0]
+                for i in np.nonzero(~vis)[0]:
+                    j = seen[np.argmin(np.abs(seen - i))]
+                    base_results[keys[i]][key]['hand_pose'] = np.array(base_results[keys[j]][key]['hand_pose'], copy=True)
+                sk = f'{side}_mano_shape'
+                if sk in id_share and len(id_share[sk]) == len(keys):
+                    id_share[sk] = [id_share[sk][i] for i in seen]
+            else:
+                P = np.stack([np.asarray(base_results[k][key]['hand_pose']) for k in keys]).mean(0)
+                U, _, Vt = np.linalg.svd(P)
+                D = np.ones(U.shape[:-1]); D[..., -1] = np.sign(np.linalg.det(U @ Vt))
+                P = (U * D[..., None, :]) @ Vt
+                for k in keys:
+                    base_results[k][key]['hand_pose'] = P.astype(np.asarray(base_results[k][key]['hand_pose']).dtype)
+            log(f'kp2d {self.cfg.kp2d}: {side} hand seen in {int(vis.sum())}/{len(keys)} frames')
+
+    def _apply_sapiens2(self, img_rgb, det_info, det_raw_info, union_box):
+        """kp2d != dwpose: replace DWPose's hand (and body/feet) points by Sapiens2's, in DWPose's 134 layout."""
+        from .modules.sapiens2.kp2d import to_dwpose134, hand_visible
+        box = det_raw_info.get('bbox')
+        if box is None or np.size(box) < 4:
+            box = union_box
+        if box is None:
+            return det_info, det_raw_info
+        g_k, g_s, g_raw = self.sapiens2(img_rgb, np.asarray(box, dtype=np.float64).reshape(-1)[:4])
+        vis = hand_visible(g_s)
+        k134, s134 = to_dwpose134(det_raw_info['keypoints'], det_raw_info['scores'], g_k, g_s, self.cfg.kp2d)
+        for side, start in (('left', 92), ('right', 113)):
+            if not vis[side]:
+                s134[start:start + 21] = 0.0
+        hands = k134[92:].copy(); hands[s134[92:] < 0.3] = -1
+        self._last_sapiens2 = {'keypoints': g_k.astype(np.float32), 'scores': g_s.astype(np.float32), 'scores_raw': g_raw.astype(np.float32),
+                               'visible': vis, 'dwpose_keypoints': np.asarray(det_raw_info['keypoints'], np.float32),
+                               'dwpose_scores': np.asarray(det_raw_info['scores'], np.float32), 'bbox': np.asarray(box, np.float32).reshape(-1)[:4]}
+        det_raw_info = dict(det_raw_info, keypoints=k134, scores=s134)
+        det_info = dict(det_info, hands=np.stack([hands[:21], hands[21:]]))
+        return det_info, det_raw_info
+
     def track_base(self, img_rgb, union_box=None, last_results=None):
         ret_images = {}
         base_results = {}
@@ -106,6 +158,9 @@ class DataPreparePipeline(object):
 
         ret_images[f'ori_image'] = img_rgb
         det_info, det_raw_info = self.dwpose_detector(img_rgb)
+        self._last_sapiens2 = None
+        if self.sapiens2 is not None:
+            det_info, det_raw_info = self._apply_sapiens2(img_rgb, det_info, det_raw_info, union_box)
         if union_box is not None: det_info['bbox'] = union_box
         if det_info['bbox'] is None: 
             print("          Missing box")
@@ -145,7 +200,12 @@ class DataPreparePipeline(object):
         mean_shape_results['smplx_shape'] = coeff_param['shape']
 
         # head related
-        crop_info  = crop_image(img_rgb, det_info['faces'], dsize=self.cfg.head_crop_size, scale=1.75) 
+        crop_info  = crop_image(img_rgb, det_info['faces'], dsize=self.cfg.head_crop_size, scale=1.75)
+        if getattr(self.cfg, "back_view", False) and last_results is not None and not np.isfinite(crop_info['M_o2c']).all():
+            # back view: DWPose face points can collapse and give a NaN head box; keep the previous frame's head crop
+            M = last_results['head_crop']['M_o2c']
+            crop_info = {'M_o2c': M, 'M_c2o': last_results['head_crop']['M_c2o'],
+                         'img_crop': cv2.warpAffine(img_rgb, M[:2], (self.cfg.head_crop_size, self.cfg.head_crop_size))}
         base_results['head_crop'] = {'M_o2c': crop_info['M_o2c'], 'M_c2o': crop_info['M_c2o']}
         ret_images['head_image'] = crop_info['img_crop']
         
@@ -159,6 +219,11 @@ class DataPreparePipeline(object):
                 base_results.update({'head_lmk_203': last_results['head_lmk_203'], 
                                      'head_lmk_70':  last_results['head_lmk_70'], 
                                      'head_lmk_mp':  last_results['head_lmk_mp']})
+            elif getattr(self.cfg, "back_view", False):
+                # back-view clip that starts with no visible face: neutral front-face landmarks as a placeholder
+                # (the SMPL-X fit ignores the FLAME head on back frames; this only keeps the frame)
+                with open(osp.join(osp.dirname(osp.dirname(osp.abspath(__file__))), 'assets', 'neutral_head_lmk.pkl'), 'rb') as f:
+                    base_results.update(pickle.load(f))
             else:
                 return None, None, None
         else:
@@ -247,6 +312,7 @@ class DataPreparePipeline(object):
                     union_box = self.get_union_human_box_in_video(out_video_fp,frame_interval)
                     lmdb_engine = LMDBEngine(out_lmdb_dir, write=True)
                     base_results = {}
+                    kp2d_side = {}
                     id_share_params_results = {}
                     with torch.no_grad():
                         last_results = None
@@ -276,6 +342,7 @@ class DataPreparePipeline(object):
                             del ret_results['flame_coeffs']['shape_params'] 
                             del ret_results['smplx_coeffs']['shape']
                             base_results[b_name] = ret_results
+                            if self.sapiens2 is not None: kp2d_side[b_name] = self._last_sapiens2
                             
                             for k, v in shape_results.items():
                                 if k not in id_share_params_results: id_share_params_results[k] = []
@@ -289,6 +356,9 @@ class DataPreparePipeline(object):
                             f.write(f"Skipping {out_video_fp} due to insufficient valid frames (min required: {self.cfg.min_frames}, found: {img_idx})")
                         continue
                         
+                    if self.sapiens2 is not None:
+                        self._fill_invisible_hands(base_results, kp2d_side, id_share_params_results)
+                        write_dict_pkl(osp.join(saving_root, 'kp2d_sapiens2.pkl'), kp2d_side)
                     for k, v in id_share_params_results.items():
                         id_share_params_results[k] = np.array(v).mean(0)
                     write_dict_pkl(id_share_params_fp, id_share_params_results)
@@ -299,6 +369,7 @@ class DataPreparePipeline(object):
                 else:
                     base_results = load_dict_pkl(base_track_fp)
                     id_share_params_results= load_dict_pkl(id_share_params_fp)
+                    kp2d_side = load_dict_pkl(osp.join(saving_root, 'kp2d_sapiens2.pkl')) if self.sapiens2 is not None else {}
 
                 if args.save_images:
                     lmdb_engine = LMDBEngine(out_lmdb_dir, write=True)
@@ -340,7 +411,41 @@ class DataPreparePipeline(object):
                     if self.cfg.fit_ehm:
                         self.ehm_opt.saving_root=saving_root
                         log(f"[{video_idx:04d}/{len(args.source_dir)}] Refining ehm-smplx parameters: {video_name}")
+                        self.ehm_opt.hand_vis = {k: v['visible'] for k, v in kp2d_side.items() if v is not None} if self.sapiens2 is not None else None
+                        if self.sapiens2 is None and getattr(self.cfg, "hand3d_gate", False):
+                            # a hand counts as seen if >=10 of its DWPose points score >=0.3 AND lie inside the frame
+                            # (DWPose extrapolates hands just outside the frame with scores >0.3)
+                            _cap = cv2.VideoCapture(out_video_fp); W, H = _cap.get(cv2.CAP_PROP_FRAME_WIDTH), _cap.get(cv2.CAP_PROP_FRAME_HEIGHT); _cap.release()
+                            def _seen(v, a):
+                                k = np.asarray(v["dwpose_raw"]["keypoints"])[a:a + 21]; s = np.asarray(v["dwpose_raw"]["scores"])[a:a + 21]
+                                return bool(((s >= 0.3) & (k[:, 0] >= 0) & (k[:, 0] < W) & (k[:, 1] >= 0) & (k[:, 1] < H)).sum() >= 10)
+                            self.ehm_opt.hand_vis = {k: {"left": _seen(v, 92), "right": _seen(v, 113)} for k, v in base_results.items()}
+                            log(f"hand3d_gate: left seen {sum(x['left'] for x in self.ehm_opt.hand_vis.values())}, right seen {sum(x['right'] for x in self.ehm_opt.hand_vis.values())} of {len(base_results)}")
+                        self.ehm_opt.free_legs = bool(getattr(self.cfg, "free_legs", False))
+                        self.ehm_opt.back_frames = None
+                        if getattr(self.cfg, "back_view", False):
+                            # seen from behind: the left shoulder lies left of the right one in the image by >20% of the torso length
+                            def _back(v):
+                                k = np.asarray(v["dwpose_raw"]["keypoints"]); s = np.asarray(v["dwpose_raw"]["scores"])
+                                if min(s[2], s[5], s[8], s[11]) < 0.3: return False
+                                torso = np.linalg.norm(k[[2, 5]].mean(0) - k[[8, 11]].mean(0))
+                                return bool(k[2, 0] - k[5, 0] > 0.2 * torso)
+                            self.ehm_opt.back_frames = {k for k, v in base_results.items() if _back(v)}
+                            if self.ehm_opt.hand_vis is None:
+                                self.ehm_opt.hand_vis = {k: {"left": True, "right": True} for k in base_results}
+                            for k in self.ehm_opt.back_frames:
+                                self.ehm_opt.hand_vis[k] = {"left": False, "right": False}
+                            log(f"back_view: {len(self.ehm_opt.back_frames)} of {len(base_results)} frames seen from behind")
+                        # the SMPL-X fit overwrites id_share_params.pkl; keep its input so a refit starts from the same state
+                        prefit_fp = osp.join(saving_root, 'id_share_params_prefit.pkl')
+                        if osp.exists(prefit_fp):
+                            id_share_params_results = load_dict_pkl(prefit_fp)
+                        else:
+                            write_dict_pkl(prefit_fp, id_share_params_results)
+                        self.ehm_opt.kp_fit = {}
                         opt_smplx_coeff,id_share_params_results = self.ehm_opt.run(optimized_result,id_share_params_results,lmdb_engine,frame_interval)
+                        write_dict_pkl(osp.join(saving_root, "kp_fit.pkl"), self.ehm_opt.kp_fit)
+                        if self.ehm_opt.back_frames is not None: log(f"back_view: init turned 180 deg on {getattr(self.ehm_opt, 'n_flipped', 0)} frames")
                         for key in base_results.keys():
                             optimized_result[key]['smplx_coeffs'] = opt_smplx_coeff[key]
                             del optimized_result[key]['left_mano_coeffs']['betas']

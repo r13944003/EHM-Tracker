@@ -2,6 +2,7 @@ import os
 import cv2
 import glob
 import torch
+import roma
 import importlib
 import numpy as np
 from tqdm.auto import tqdm
@@ -89,6 +90,10 @@ class EhmOptimizer(object):
                                          self.ehm.smplx.lmk_203_front_indices,
                                          self.ehm.smplx.lmk_mp_indices, metric='l1').to(self.device)
         self.metric = torch.nn.L1Loss().to(self.device)
+        self.hand_vis = None  # kp2d != dwpose: {frame: {'left': bool, 'right': bool}}; unseen hands get no HaMeR 3D term
+        self.free_legs = False  # drop the zero-pose priors on hips/knees/ankles/feet/spine so the legs follow the 2D points
+        self.back_frames = None  # set of frame keys seen from behind: no FLAME head 3D term, no face/hand 2D points, init turned to match the 2D shoulders
+        self.kp_fit = None  # dict to collect, per frame, the final fitted vs detected DWPose body+foot points (24, body-crop px)
         self.pose_loss = PoseLoss().to(self.device)
         
         if self.use_vposer:
@@ -213,7 +218,14 @@ class EhmOptimizer(object):
                                                                                                 batch_mano_right, batch_base['right_hand_crop'],
                                                                                                 batch_base['body_crop'])
 
-        weight, weight_keep = get_2d_keypoints_weight(body_lmk_score)
+        weight, weight_keep = get_2d_keypoints_weight(body_lmk_score, leg_thr=0.5 if self.free_legs else 0.87)  # free_legs: lifted legs score ~0.7-0.8
+        back_w = None
+        if self.back_frames is not None:
+            back_w = torch.tensor([float(f in self.back_frames) for f in track_frames], device=self.device)
+            weight[back_w > 0, 24:] = 0  # face contour, face and hand 2D points
+            # the ears stay visible from behind and are the only cue left for where the head is (bowed, turned)
+            ears = (body_lmk_score[:, 16:18] > 0.5).float() * 40
+            weight[back_w > 0, 16:18, 0] = ears[back_w > 0]
         
         _lr_decay=1.0
         if batch_id>0:
@@ -222,6 +234,21 @@ class EhmOptimizer(object):
         # init ref info
         with torch.no_grad():
             smplx_init_pose = batch_smplx['body_pose'].clone()
+            if back_w is not None and back_w.any():
+                # PIXIE tends to predict a front-facing body on back views; turn such frames 180 deg about the vertical axis
+                # when the projected init shoulders are in the opposite left/right order to the detected ones
+                _d = self.ehm(batch_smplx, batch_flame, {'left_hand': batch_mano_left, 'right_hand': batch_mano_right}, pose_type='aa')
+                _c = GS_Camera(**self.build_cameras_kwargs(batch_size, focal_length=self.body_focal_length)).to(self.device)
+                _R, _T = batch_smplx['camera_RT_params'].split([3, 1], dim=-1)
+                _pj = _c.transform_points_screen(_d['joints'], R=_R, T=_T.squeeze(-1))
+                init_lr = torch.sign(_pj[:, 16, 0] - _pj[:, 17, 0])          # SMPL-X 16 left, 17 right shoulder
+                det_lr = torch.sign(gt_lmk_2d['keypoints'][:, 5, 0] - gt_lmk_2d['keypoints'][:, 2, 0]).to(init_lr)  # DWPose 5 left, 2 right shoulder
+                flip = (back_w > 0) & (init_lr != det_lr)
+                if flip.any():
+                    Ry = torch.tensor([[-1., 0, 0], [0, 1, 0], [0, 0, -1]], device=self.device)
+                    gp = batch_smplx['global_pose']
+                    gp[flip] = roma.rotmat_to_rotvec(Ry @ roma.rotvec_to_rotmat(gp[flip].reshape(-1, 3))).reshape(gp[flip].shape).to(gp)
+                self.n_flipped = getattr(self, 'n_flipped', 0) + int(flip.sum())
             smplx_init_dict = self.ehm(batch_smplx, batch_flame, {'left_hand': batch_mano_left, 'right_hand': batch_mano_right}, pose_type='aa')
             
             cameras_kwargs = self.build_cameras_kwargs(batch_size,focal_length=self.body_focal_length)
@@ -268,6 +295,9 @@ class EhmOptimizer(object):
             {"params":[hand_scale],"lr":1e-4*_lr_decay},
         ])
 
+        hand_w = None
+        if self.hand_vis is not None:
+            hand_w = torch.tensor([[float(self.hand_vis[f]['left']), float(self.hand_vis[f]['right'])] if f in self.hand_vis else [1.0, 1.0] for f in track_frames], device=self.device)
         t_bar = tqdm(range(steps), desc='Start tuning SMPLX global params [Warmup]')
         for i_step in t_bar:
             batch_smplx['head_scale']=head_scale.expand(batch_size, -1)
@@ -297,18 +327,24 @@ class EhmOptimizer(object):
             pred_head_joint    = proj_joints[:, 23:25].mean(dim=1, keepdim=True)
             pred_head_vertices[..., 2] = (pred_head_vertices[..., 2] - pred_head_joint[..., 2])
             loss_3d_head = self.metric(pred_head_vertices, ref_head_vertices) * 5 #2.0*5
+            if back_w is not None:
+                loss_3d_head = ((pred_head_vertices - ref_head_vertices).abs().mean((1, 2)) * (1 - back_w)).mean() * 5
 
             pred_hand_l_vertices = proj_vertices[:, self.ehm.smplx.smplx2mano_ind['left_hand']]
             pred_hand_l_joint    = proj_joints[:, 20:21, :]
             pred_hand_l_vertices[..., 2] = (pred_hand_l_vertices[..., 2] - pred_hand_l_joint[..., 2])
             loss_3d_hand_l = self.metric(pred_hand_l_vertices[:, self.ehm.mano.selected_vert_ids], 
                                          ref_hand_l_vertices[:, self.ehm.mano.selected_vert_ids])*0.25
+            if hand_w is not None:
+                loss_3d_hand_l = ((pred_hand_l_vertices[:, self.ehm.mano.selected_vert_ids] - ref_hand_l_vertices[:, self.ehm.mano.selected_vert_ids]).abs().mean((1, 2)) * hand_w[:, 0]).mean() * 0.25
 
             pred_hand_r_vertices = proj_vertices[:, self.ehm.smplx.smplx2mano_ind['right_hand']]
             pred_hand_r_joint    = proj_joints[:, 21:22, :]
             pred_hand_r_vertices[..., 2] = (pred_hand_r_vertices[..., 2] - pred_hand_r_joint[..., 2])
             loss_3d_hand_r = self.metric(pred_hand_r_vertices[:, self.ehm.mano.selected_vert_ids], 
                                          ref_hand_r_vertices[:, self.ehm.mano.selected_vert_ids])*0.25
+            if hand_w is not None:
+                loss_3d_hand_r = ((pred_hand_r_vertices[:, self.ehm.mano.selected_vert_ids] - ref_hand_r_vertices[:, self.ehm.mano.selected_vert_ids]).abs().mean((1, 2)) * hand_w[:, 1]).mean() * 0.25
             
             loss_3d_z = (self.metric(proj_joints[..., 2], ref_proj_joints[..., 2]) + \
                         self.metric(proj_vertices[..., 2], ref_proj_vertices[..., 2]))*2.5
@@ -327,7 +363,17 @@ class EhmOptimizer(object):
 
             loss_smplx_leg_pose =torch.mean((batch_smplx['body_pose'][:, leg_body_joints]) ** 2)*4e2 
             loss_smplx_pose_reg = torch.mean(batch_smplx['body_pose'][:, freezed_body_joints] ** 2) * 4e2 
-            loss_smplx_pose_reg+=torch.mean(batch_smplx['body_pose']**2)*100
+            if self.free_legs:
+                loss_smplx_leg_pose = 0
+                loss_smplx_pose_reg = 0
+            if back_w is None:
+                loss_smplx_pose_reg+=torch.mean(batch_smplx['body_pose']**2)*100
+            else:
+                # back frames: no face term says how the head is bowed, so pull neck (11) and head (14) toward
+                # PIXIE's body-image estimate instead of toward zero (upright)
+                _hn = torch.zeros_like(batch_smplx['body_pose'][..., :1]); _hn[back_w > 0, 11] = 1; _hn[back_w > 0, 14] = 1
+                loss_smplx_pose_reg += torch.mean(batch_smplx['body_pose']**2 * (1 - _hn))*100
+                loss_smplx_pose_reg += torch.mean((batch_smplx['body_pose'] - smplx_init_pose)**2 * _hn)*100
             loss_smplx_hand_pose_reg = (self.pose_loss(batch_smplx['right_hand_pose'], batch_smplx['right_hand_pose']*0)+self.pose_loss(batch_smplx['left_hand_pose'], batch_smplx['left_hand_pose']*0))*0.1
             loss_scale_reg=(((hand_scale-1.0)**2).mean()+((head_scale-1.0)**2).mean())*1e2
             
@@ -385,6 +431,10 @@ class EhmOptimizer(object):
                         cv2.imwrite(os.path.join(save_path,f"vis_fit_smplx_bid-{batch_id}_stp-{i_step}_{im_idx}.png"), cv2.cvtColor(_img.copy(), cv2.COLOR_RGB2BGR))
                         del _img
         
+        if self.kp_fit is not None:
+            for idx, name in enumerate(track_frames):
+                self.kp_fit[name] = {'pred': pred_kps3d[idx, :24, :2].detach().cpu().numpy(), 'gt': gt_lmk_2d['keypoints'][idx, :24].float().cpu().numpy(),
+                                     'score': body_lmk_score[idx, :24].float().cpu().numpy()}
         batch_smplx['camera_RT_params'].requires_grad=False
         batch_smplx['camera_RT_params'][:, :3, 3]=gl_T.detach()
         # batch_smplx['camera_RT_params'][:, :3, :3]=gl_R.detach()
@@ -447,7 +497,7 @@ def data_to_device(data_dict, device='cuda'):
             continue
     return data_dict
 
-def get_2d_keypoints_weight(body_lmk_score):
+def get_2d_keypoints_weight(body_lmk_score, leg_thr=0.87):
     weight = body_lmk_score.clone()
     weight[weight <= 0.3] *= 0
     weight[weight > 0.3]  *= 2
@@ -455,7 +505,7 @@ def get_2d_keypoints_weight(body_lmk_score):
     weight[:,-42:]=(body_lmk_score[:,-42:]>0.7)*weight[:,-42:]
     kps_w = torch.from_numpy(smplx_to_dwpose()[1]).unsqueeze(0).to(body_lmk_score.device)
     weight = weight * kps_w
-    weight[:,[9,10,12,13,18,19,20,21,22,23]]=(body_lmk_score[:,[9,10,12,13,18,19,20,21,22,23]]>0.87)*weight[:,[9,10,12,13,18,19,20,21,22,23]]
+    weight[:,[9,10,12,13,18,19,20,21,22,23]]=(body_lmk_score[:,[9,10,12,13,18,19,20,21,22,23]]>leg_thr)*weight[:,[9,10,12,13,18,19,20,21,22,23]]
     weight = weight.unsqueeze(-1).float()
     weight_keep = torch.zeros_like(weight)
     weight_keep[weight < 0.2] = 10

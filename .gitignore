@@ -1,0 +1,9 @@
+__pycache__/
+# downloaded weights and licensed models (see GUAVA kev_exp/2026-12-12_ehm_tracker_env)
+pretrained/
+results/
+assets/examples/
+assets/FLAME/FLAME2020/
+assets/SMPLX/SMPLX_NEUTRAL_2020.npz
+assets/SMPLX/flame_generic_model.pkl
+assets/StyleMatte/
