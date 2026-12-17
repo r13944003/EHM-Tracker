@@ -91,6 +91,9 @@ class EhmOptimizer(object):
                                          self.ehm.smplx.lmk_mp_indices, metric='l1').to(self.device)
         self.metric = torch.nn.L1Loss().to(self.device)
         self.hand_vis = None  # kp2d != dwpose: {frame: {'left': bool, 'right': bool}}; unseen hands get no HaMeR 3D term
+        self.trust_init_orient = False  # body init orientation is reliable (SAM 3D Body): no 180 deg turn of back frames
+        self.hand_init_unseen = False  # hands hand_vis marks unseen keep the body init's finger pose instead of HaMeR's
+        self.hold_head_init = False  # neck and head rotation stay at the body init (SAM 3D Body); FLAME still gives shape and expression
         self.free_legs = False  # drop the zero-pose priors on hips/knees/ankles/feet/spine so the legs follow the 2D points
         self.back_frames = None  # set of frame keys seen from behind: no FLAME head 3D term, no face/hand 2D points, init turned to match the 2D shoulders
         self.kp_fit = None  # dict to collect, per frame, the final fitted vs detected DWPose body+foot points (24, body-crop px)
@@ -189,8 +192,16 @@ class EhmOptimizer(object):
         right_hand_pose=converter.batch_matrix2axis(batch_mano_right["hand_pose"][:,0].flatten(0,1)).reshape(b,1, n, 3)#roma.mappings.rotmat_to_rotvec(batch_mano_right["hand_pose"][:,0,...])[:,None,...] 
         left_hand_pose[:,1::3]*=-1
         left_hand_pose[:,2::3]*=-1
+        _init_hands = {k: batch_smplx[k].detach().clone() for k in ('left_hand_pose', 'right_hand_pose')}
         batch_smplx["left_hand_pose"]=left_hand_pose.detach().clone().reshape(b,1, n, 3)
         batch_smplx["right_hand_pose"]=right_hand_pose.detach().clone()
+        if self.hand_init_unseen and self.hand_vis is not None:
+            # unseen hand: HaMeR ran on a guessed crop, keep the body init's fingers (SAM 3D Body sees the whole person)
+            for side in ('left', 'right'):
+                k = f'{side}_hand_pose'
+                for i, f in enumerate(track_frames):
+                    if not self.hand_vis.get(f, {side: True})[side]:
+                        batch_smplx[k][i] = _init_hands[k][i].reshape(batch_smplx[k][i].shape).to(batch_smplx[k])
         
         batch_smplx  = {kk: vv.squeeze() for kk, vv in batch_smplx.items()}
         batch_mano_left  = {kk: vv.squeeze() for kk, vv in batch_mano_left.items()}
@@ -234,7 +245,7 @@ class EhmOptimizer(object):
         # init ref info
         with torch.no_grad():
             smplx_init_pose = batch_smplx['body_pose'].clone()
-            if back_w is not None and back_w.any():
+            if back_w is not None and back_w.any() and not self.trust_init_orient:
                 # PIXIE tends to predict a front-facing body on back views; turn such frames 180 deg about the vertical axis
                 # when the projected init shoulders are in the opposite left/right order to the detected ones
                 _d = self.ehm(batch_smplx, batch_flame, {'left_hand': batch_mano_left, 'right_hand': batch_mano_right}, pose_type='aa')
@@ -398,6 +409,9 @@ class EhmOptimizer(object):
             opt_p.zero_grad()
             total_loss.backward()
             opt_p.step()
+            if self.hold_head_init:
+                with torch.no_grad():
+                    batch_smplx['body_pose'][..., [11, 14], :] = smplx_init_pose[..., [11, 14], :]
             
             if batch_imgs is not None and i_step%(steps-1)==0:
                 with torch.no_grad():

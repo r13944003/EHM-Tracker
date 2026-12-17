@@ -60,6 +60,16 @@ class DataPreparePipeline(object):
         self.ehm = self.ehm_opt.ehm
         self.head_renderer = self.flame_opt.renderer
         self.body_renderer = self.ehm_opt.body_renderer
+        # optional callable(coeff_param, body_crop) -> coeff_param: replaces PIXIE's body estimate (e.g. SAM 3D Body)
+        self.body_init = None
+        # visibility fallbacks (off = EHM as released):
+        # face_fallback: no face (landmark detectors fail, or < 34 of DWPose's 68 face points score > 0.5) -> no FLAME
+        #   fit, neutral face, tracked like a back view (no FLAME head 3D term, no face/hand 2D points)
+        # hand_gate: a hand counts as seen if >= 10 of its 21 DWPose points score >= 0.3 inside the image; unseen hands
+        #   get no HaMeR term and keep the body init's fingers
+        self.face_fallback = False
+        self.hand_gate = False
+        self.fallback_flame_shape = None  # (1, 300) FLAME shape for face_fallback photos (from the front photo's tracking)
 
     def get_image_name(self, image_fp, using_last_k=1):
         aa_names  = []
@@ -149,6 +159,8 @@ class DataPreparePipeline(object):
         coeff_param = orginaze_body_pose(coeff_param)
         coeff_param['camera_RT_params'] = self.cvt_cam_to_persp_cam_fov_body(coeff_param['body_cam'])
         coeff_param = {k: v.cpu().numpy() for k, v in coeff_param.items()}
+        if self.body_init is not None:
+            coeff_param = self.body_init(coeff_param, base_results['body_crop'])
         base_results['smplx_coeffs'] = coeff_param
         mean_shape_results['smplx_shape'] = coeff_param['shape']
 
@@ -162,7 +174,11 @@ class DataPreparePipeline(object):
         lmk70 = self.lmk70_detector.run(t_img[None]/255.)['pts'] * 2
         lmk_mp = self.mp_detector.run(crop_info['img_crop'])['pts']
         
-        if lmk203 is None or lmk_mp is None or lmk70 is None:
+        face_seen = (np.asarray(det_raw_info['scores']).reshape(-1)[24:92] > 0.5).sum() >= 34
+        if self.face_fallback and (lmk203 is None or lmk_mp is None or lmk70 is None or not face_seen):
+            base_results.update({'head_lmk_203': np.zeros((203, 2), np.float32), 'head_lmk_70': np.zeros((70, 2), np.float32),
+                                 'head_lmk_mp': np.zeros((478, 2), np.float32), 'no_face': True})
+        elif lmk203 is None or lmk_mp is None or lmk70 is None:
             if last_results is not None:
                 base_results.update({'head_lmk_203': last_results['head_lmk_203'], 
                                      'head_lmk_70':  last_results['head_lmk_70'], 
@@ -181,7 +197,7 @@ class DataPreparePipeline(object):
         coeff_param = self.teaser_encoder(cropped_image.astype(np.float32))
         coeff_param['camera_RT_params'] = self.cvt_cam_to_persp_cam_fov(torch.from_numpy(coeff_param['cam'])).numpy()
         base_results.update({'flame_coeffs': coeff_param})
-        mean_shape_results['flame_shape'] = coeff_param['shape_params']
+        mean_shape_results['flame_shape'] = coeff_param['shape_params'] * (0 if base_results.get('no_face') else 1)
 
         # hand related
         all_hands_kps = det_info['hands']
@@ -220,6 +236,7 @@ class DataPreparePipeline(object):
         ######## process driving info ########
         for image_idx, image_fp in enumerate(args.input_dir):
             image_name = self.get_image_name(image_fp, 1)
+            self._no_face, self._hand_vis = set(), {}
             saving_root = os.path.join(out_dir, image_name)
             out_image_fp=image_fp
             out_lmdb_dir = os.path.join(saving_root, 'img_lmdb')
@@ -280,6 +297,12 @@ class DataPreparePipeline(object):
                             
                             del ret_results['flame_coeffs']['shape_params'] #shape
                             del ret_results['smplx_coeffs']['shape'] #shape
+                            if ret_results.pop('no_face', False): self._no_face.add(b_name)
+                            if self.hand_gate:
+                                _k = np.asarray(ret_results['dwpose_raw']['keypoints']).reshape(-1, 2); _s = np.asarray(ret_results['dwpose_raw']['scores']).reshape(-1)
+                                _H, _W = img_rgb.shape[:2]
+                                _seen = lambda a: bool(((_s[a:a + 21] >= 0.3) & (_k[a:a + 21, 0] >= 0) & (_k[a:a + 21, 0] < _W) & (_k[a:a + 21, 1] >= 0) & (_k[a:a + 21, 1] < _H)).sum() >= 10)
+                                self._hand_vis[b_name] = {'left': _seen(92), 'right': _seen(113)}
                             base_results[b_name] = ret_results
                             
                         # merge mean shape results
@@ -307,7 +330,22 @@ class DataPreparePipeline(object):
                     
                 else:
                     lmdb_engine = LMDBEngine(out_lmdb_dir, write=True)
-                    if self.cfg.fit_flame:
+                    if self._no_face and self._no_face >= set(base_results.keys()):
+                        # face fallback: no FLAME fit; neutral face, head pose from the SMPL-X body
+                        log(f"face_fallback: no face in {sorted(self._no_face)}, FLAME fit skipped")
+                        for key in base_results.keys():
+                            fc = base_results[key]['flame_coeffs']
+                            base_results[key]['flame_coeffs'] = {
+                                'expression_params': np.zeros(50, np.float32), 'jaw_params': np.zeros(3, np.float32),
+                                'pose_params': np.asarray(fc['pose_params'], np.float32).reshape(3), 'neck_pose_params': np.zeros(3, np.float32),
+                                'eye_pose_params': np.zeros(6, np.float32), 'eyelid_params': np.zeros(2, np.float32),
+                                'camera_RT_params': np.asarray(fc['camera_RT_params'], np.float32).reshape(3, 4),
+                                'cam': np.asarray(fc['cam'], np.float32).reshape(3)}
+                        # FLAME shape: the same person's front photo (TEASER + FLAME fit) when given, else zeros
+                        id_share_params_results['flame_shape'] = self.fallback_flame_shape if self.fallback_flame_shape is not None else np.zeros((1, 300), np.float32)
+                        write_dict_pkl(optim_track_fp_flame, base_results)
+                        optimized_result = base_results
+                    elif self.cfg.fit_flame:
                         self.flame_opt.saving_root=saving_root
                         log(f"[{image_idx:04d}/{len(args.input_dir)}] Refining head parameters: {image_name}")
                         opt_flame_coeff,id_share_params_results = self.flame_opt.run(optimized_result,id_share_params_results,lmdb_engine,steps=201)
@@ -325,6 +363,12 @@ class DataPreparePipeline(object):
                     if self.cfg.fit_ehm:
                         self.ehm_opt.saving_root=saving_root
                         log(f"[{image_idx:04d}/{len(args.input_dir)}] Refining ehm-smplx parameters: {image_name}")
+                        self.ehm_opt.back_frames = set(self._no_face) if self.face_fallback else None
+                        self.ehm_opt.hand_vis = dict(self._hand_vis) if self.hand_gate else None
+                        if self.ehm_opt.hand_vis is not None:
+                            for k in self._no_face: self.ehm_opt.hand_vis[k] = {'left': False, 'right': False}
+                            log(f"hand_gate: {self.ehm_opt.hand_vis}")
+                        self.ehm_opt.hand_init_unseen = self.hand_gate
                         opt_smplx_coeff,id_share_params_results = self.ehm_opt.run(optimized_result,id_share_params_results,lmdb_engine,steps=101)
                         for key in base_results.keys():
                             optimized_result[key]['smplx_coeffs'] = opt_smplx_coeff[key]
