@@ -60,8 +60,6 @@ class DataPreparePipeline(object):
         self.ehm = self.ehm_opt.ehm
         self.head_renderer = self.flame_opt.renderer
         self.body_renderer = self.ehm_opt.body_renderer
-        # optional callable(coeff_param, body_crop) -> coeff_param: replaces PIXIE's body estimate (e.g. SAM 3D Body)
-        self.body_init = None
         # visibility fallbacks (off = EHM as released):
         # face_fallback: no face (landmark detectors fail, or < 34 of DWPose's 68 face points score > 0.5) -> no FLAME
         #   fit, neutral face, tracked like a back view (no FLAME head 3D term, no face/hand 2D points)
@@ -159,8 +157,6 @@ class DataPreparePipeline(object):
         coeff_param = orginaze_body_pose(coeff_param)
         coeff_param['camera_RT_params'] = self.cvt_cam_to_persp_cam_fov_body(coeff_param['body_cam'])
         coeff_param = {k: v.cpu().numpy() for k, v in coeff_param.items()}
-        if self.body_init is not None:
-            coeff_param = self.body_init(coeff_param, base_results['body_crop'])
         base_results['smplx_coeffs'] = coeff_param
         mean_shape_results['smplx_shape'] = coeff_param['shape']
 

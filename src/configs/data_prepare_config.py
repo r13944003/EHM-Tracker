@@ -54,9 +54,7 @@ class DataPreparationConfig(PrintableConfig):
     check_hand_score: float = 0.7
     check_hand_dist:  float = body_hd_size*3
     not_check_hand: bool = False
-    kp2d: str = "dwpose"
     hand3d_gate: bool = False
     free_legs: bool = False
     back_view: bool = False
-    sapiens2_onnx_path: str = "pretrained/sapiens2/sapiens2_0.4b_pose.onnx"
     

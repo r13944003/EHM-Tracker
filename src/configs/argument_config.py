@@ -17,8 +17,7 @@ class ArgumentConfig(PrintableConfig):
     save_visual_render: bool = False
     check_hand_score: float = 0.7
     not_check_hand: bool = False
-    kp2d: str = "dwpose"  # 2D keypoints for body/hands: dwpose (original) | sapiens2_hands | sapiens2 (body+feet+hands)
-    hand3d_gate: bool = False  # dwpose mode: drop the HaMeR 3D hand term on frames where DWPose has <10 hand points >=0.3 inside the frame (sapiens2 modes always gate)
+    hand3d_gate: bool = False  # drop the HaMeR 3D hand term on frames where DWPose has <10 hand points >=0.3 inside the frame
     free_legs: bool = False  # drop the zero-pose priors on legs and spine in the SMPL-X fit and use knee/ankle/foot points from score 0.5 (not 0.87) (full-body clips)
     back_view: bool = False  # frames whose DWPose shoulders are in back-view order: body 2D points only (no FLAME head / HaMeR / face and hand 2D), init turned to match
     

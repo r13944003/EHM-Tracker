@@ -90,13 +90,10 @@ class EhmOptimizer(object):
                                          self.ehm.smplx.lmk_203_front_indices,
                                          self.ehm.smplx.lmk_mp_indices, metric='l1').to(self.device)
         self.metric = torch.nn.L1Loss().to(self.device)
-        self.hand_vis = None  # kp2d != dwpose: {frame: {'left': bool, 'right': bool}}; unseen hands get no HaMeR 3D term
-        self.trust_init_orient = False  # body init orientation is reliable (SAM 3D Body): no 180 deg turn of back frames
-        self.hand_init_unseen = False  # hands hand_vis marks unseen keep the body init's finger pose instead of HaMeR's
-        self.hold_head_init = False  # neck and head rotation stay at the body init (SAM 3D Body); FLAME still gives shape and expression
+        self.hand_vis = None  # {frame: {'left': bool, 'right': bool}}; unseen hands get no HaMeR 3D term
+        self.hand_init_unseen = False  # unseen hands keep the body init's finger pose instead of HaMeR's
         self.free_legs = False  # drop the zero-pose priors on hips/knees/ankles/feet/spine so the legs follow the 2D points
         self.back_frames = None  # set of frame keys seen from behind: no FLAME head 3D term, no face/hand 2D points, init turned to match the 2D shoulders
-        self.kp_fit = None  # dict to collect, per frame, the final fitted vs detected DWPose body+foot points (24, body-crop px)
         self.pose_loss = PoseLoss().to(self.device)
         
         if self.use_vposer:
@@ -245,7 +242,7 @@ class EhmOptimizer(object):
         # init ref info
         with torch.no_grad():
             smplx_init_pose = batch_smplx['body_pose'].clone()
-            if back_w is not None and back_w.any() and not self.trust_init_orient:
+            if back_w is not None and back_w.any():
                 # PIXIE tends to predict a front-facing body on back views; turn such frames 180 deg about the vertical axis
                 # when the projected init shoulders are in the opposite left/right order to the detected ones
                 _d = self.ehm(batch_smplx, batch_flame, {'left_hand': batch_mano_left, 'right_hand': batch_mano_right}, pose_type='aa')
@@ -409,9 +406,6 @@ class EhmOptimizer(object):
             opt_p.zero_grad()
             total_loss.backward()
             opt_p.step()
-            if self.hold_head_init:
-                with torch.no_grad():
-                    batch_smplx['body_pose'][..., [11, 14], :] = smplx_init_pose[..., [11, 14], :]
             
             if batch_imgs is not None and i_step%(steps-1)==0:
                 with torch.no_grad():
@@ -445,10 +439,6 @@ class EhmOptimizer(object):
                         cv2.imwrite(os.path.join(save_path,f"vis_fit_smplx_bid-{batch_id}_stp-{i_step}_{im_idx}.png"), cv2.cvtColor(_img.copy(), cv2.COLOR_RGB2BGR))
                         del _img
         
-        if self.kp_fit is not None:
-            for idx, name in enumerate(track_frames):
-                self.kp_fit[name] = {'pred': pred_kps3d[idx, :24, :2].detach().cpu().numpy(), 'gt': gt_lmk_2d['keypoints'][idx, :24].float().cpu().numpy(),
-                                     'score': body_lmk_score[idx, :24].float().cpu().numpy()}
         batch_smplx['camera_RT_params'].requires_grad=False
         batch_smplx['camera_RT_params'][:, :3, 3]=gl_T.detach()
         # batch_smplx['camera_RT_params'][:, :3, :3]=gl_R.detach()
